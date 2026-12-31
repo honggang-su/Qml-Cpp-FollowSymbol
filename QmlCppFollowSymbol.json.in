@@ -6,7 +6,7 @@
     "Vendor" : "Personal",
     "VendorId" : "personal",
     "Copyright" : "Copyright (C) 2026",
-    "License" : "MIT",
+    "License" : "MIT + No Claude",
     "Description" : "Follow symbol from QML to C++",
     "Url" : "https://www.personal.com",
     "DocumentationUrl" : "",
