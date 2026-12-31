@@ -32,13 +32,6 @@
 #include <cplusplus/Scope.h>
 #include <cplusplus/Symbol.h>
 #include <cppeditor/cppmodelmanager.h>
-#include <languageclient/client.h>
-#include <languageclient/documentsymbolcache.h>
-#include <languageclient/languageclientmanager.h>
-#include <languageclient/languageclientutils.h>
-#include <languageserverprotocol/languagefeatures.h>
-#include <languageserverprotocol/lsptypes.h>
-#include <languageserverprotocol/textsynchronization.h>
 #include <projectexplorer/project.h>
 #include <projectexplorer/projectmanager.h>
 #include <texteditor/textdocument.h>
@@ -250,37 +243,6 @@ QString QmlCppFollowSymbolPlugin::wordAt(const QString& line, int column) const
     return QString();
 }
 
-LanguageClient::Client* QmlCppFollowSymbolPlugin::findClient(
-    ProjectExplorer::Project* project, const Utils::FilePath& filePath) const
-{
-    const QList<LanguageClient::Client*> clients = LanguageClient::LanguageClientManager::clients();
-    qWarning("[QmlCppFollowSymbol] total clients=%d", clients.size());
-
-    LanguageClient::Client* projectClient = nullptr;
-    for (LanguageClient::Client* client : clients) {
-        qWarning("[QmlCppFollowSymbol] candidate id=%s name=%s project=%p reachable=%d state=%d",
-                 qPrintable(client->id().toString()), qPrintable(client->name()),
-                 static_cast<void*>(client->project()), client->reachable() ? 1 : 0,
-                 static_cast<int>(client->state()));
-        if (!client->reachable() || client->project() != project) {
-            continue;
-        }
-        const QString id = client->id().toString();
-        const QString name = client->name();
-        if (id.contains("clangd", Qt::CaseInsensitive)
-            || name.contains("clangd", Qt::CaseInsensitive)) {
-            return client;
-        }
-        if (projectClient == nullptr) {
-            projectClient = client;
-        }
-    }
-    if (projectClient != nullptr) {
-        return projectClient;
-    }
-    return LanguageClient::LanguageClientManager::clientForFilePath(filePath);
-}
-
 bool QmlCppFollowSymbolPlugin::findClassInCodeModel(const QString& className,
                                                     QString* filePath, int* line,
                                                     int* column) const
@@ -315,6 +277,20 @@ bool QmlCppFollowSymbolPlugin::findClassInCodeModel(const QString& className,
     return false;
 }
 
+bool QmlCppFollowSymbolPlugin::locateClassWithCodeModel(const QString& className,
+                                                        QString* filePath, int* line,
+                                                        int* column)
+{
+    const bool hit = findClassInCodeModel(className, filePath, line, column);
+    if (hit) {
+        qWarning("[QmlCppFollowSymbol] HIT code model %s -> %s:%d:%d",
+                 qPrintable(className), qPrintable(*filePath), *line, *column);
+    } else {
+        qWarning("[QmlCppFollowSymbol] code model miss %s", qPrintable(className));
+    }
+    return hit;
+}
+
 bool QmlCppFollowSymbolPlugin::findInCodeModel(const QString& className)
 {
     QElapsedTimer searchTimer;
@@ -327,7 +303,7 @@ bool QmlCppFollowSymbolPlugin::findInCodeModel(const QString& className)
                  qPrintable(className), qPrintable(filePath), line,
                  static_cast<long long>(searchTimer.elapsed()));
         Core::EditorManager::openEditorAt(
-            Utils::Link(Utils::FilePath::fromString(filePath), line, column));
+            Utils::Link(Utils::FilePath::fromString(filePath), line, qMax(0, column - 1)));
         return true;
     }
     qWarning("[QmlCppFollowSymbol] code model miss %s elapsed=%lld ms",
@@ -1152,12 +1128,220 @@ bool QmlCppFollowSymbolPlugin::resolveMemberTarget(const QTextCursor& cursor,
     return false;
 }
 
+QString QmlCppFollowSymbolPlugin::signalNameFromHandler(const QString& token) const
+{
+    if (token.size() < 3 || !token.startsWith(QLatin1String("on")) || !token.at(2).isUpper()) {
+        return QString();
+    }
+    QString signalName = token.mid(2);
+    signalName[0] = signalName.at(0).toLower();
+    return signalName;
+}
+
+QString QmlCppFollowSymbolPlugin::findConnectionsTarget(const QTextCursor& cursor) const
+{
+    QTextDocument* document = cursor.document();
+    if (document == nullptr) {
+        return QString();
+    }
+    const QString masked = maskedCode(document->toPlainText());
+    const int cursorPos = qMin(cursor.position(), masked.size());
+    int depth = 0;
+    for (int i = cursorPos - 1; i >= 0; --i) {
+        const QChar ch = masked.at(i);
+        if (ch == QLatin1Char('}')) {
+            ++depth;
+            continue;
+        }
+        if (ch == QLatin1Char('{')) {
+            if (depth > 0) {
+                --depth;
+                continue;
+            }
+            const int lineStart = masked.lastIndexOf(QLatin1Char('\n'), i - 1) + 1;
+            const QString prefix = masked.mid(lineStart, i - lineStart).trimmed();
+            if (prefix != QLatin1String("Connections")) {
+                continue;
+            }
+            int bodyDepth = 1;
+            int closePos = i + 1;
+            for (; closePos < masked.size(); ++closePos) {
+                const QChar bodyChar = masked.at(closePos);
+                if (bodyChar == QLatin1Char('{')) {
+                    ++bodyDepth;
+                } else if (bodyChar == QLatin1Char('}')) {
+                    --bodyDepth;
+                    if (bodyDepth == 0) {
+                        break;
+                    }
+                }
+            }
+            if (bodyDepth != 0) {
+                return QString();
+            }
+            const QString body = masked.mid(i + 1, closePos - i - 1);
+            static const QRegularExpression targetRegExp(
+                QStringLiteral("\\btarget\\s*:\\s*([A-Za-z_][A-Za-z0-9_]*)"));
+            const QRegularExpressionMatch match = targetRegExp.match(body);
+            if (match.hasMatch()) {
+                return match.captured(1);
+            }
+            return QString();
+        }
+    }
+    return QString();
+}
+
+bool QmlCppFollowSymbolPlugin::resolveSignalTarget(const QTextCursor& cursor,
+                                                   const RegistrationIndex& index,
+                                                   QString* filePath, int* line, int* column)
+{
+    const QString token = wordAt(cursor.block().text(), cursor.columnNumber());
+    const QString signalName = signalNameFromHandler(token);
+    if (signalName.isEmpty()) {
+        return false;
+    }
+    const QString target = findConnectionsTarget(cursor);
+    QString className;
+    if (!target.isEmpty()) {
+        if (!resolveReceiverClass(index, target, &className)) {
+            return false;
+        }
+    } else {
+        const QString objectType = findEnclosingObjectType(cursor);
+        if (objectType.isEmpty() || !resolveReceiverClass(index, objectType, &className)) {
+            return false;
+        }
+    }
+    QString classFile = index.filePathFor(className);
+    if (!classFile.isEmpty() && findMethodInFile(classFile, signalName, line, column)) {
+        *filePath = classFile;
+        return true;
+    }
+    if (findMethodInClass(className, signalName, filePath, line, column)) {
+        return true;
+    }
+    if (classFile.isEmpty()) {
+        QString classFilePath;
+        int classLine = 0;
+        int classColumn = 0;
+        if (findClassInCodeModel(className, &classFilePath, &classLine, &classColumn)
+            && findMethodInFile(classFilePath, signalName, line, column)) {
+            *filePath = classFilePath;
+            return true;
+        }
+    }
+    return false;
+}
+
+QString QmlCppFollowSymbolPlugin::findEnclosingObjectType(const QTextCursor& cursor) const
+{
+    QTextDocument* document = cursor.document();
+    if (document == nullptr) {
+        return QString();
+    }
+    const QString masked = maskedCode(document->toPlainText());
+    const int cursorPos = qMin(cursor.position(), masked.size());
+    int depth = 0;
+    for (int i = cursorPos - 1; i >= 0; --i) {
+        const QChar ch = masked.at(i);
+        if (ch == QLatin1Char('}')) {
+            ++depth;
+            continue;
+        }
+        if (ch != QLatin1Char('{')) {
+            continue;
+        }
+        if (depth > 0) {
+            --depth;
+            continue;
+        }
+        const int lineStart = masked.lastIndexOf(QLatin1Char('\n'), i - 1) + 1;
+        const QString prefix = masked.mid(lineStart, i - lineStart).trimmed();
+        static const QRegularExpression typeRegExp(
+            QStringLiteral("([A-Za-z_][A-Za-z0-9_]*)\\s*$"));
+        const QRegularExpressionMatch match = typeRegExp.match(prefix);
+        return match.hasMatch() ? match.captured(1) : QString();
+    }
+    return QString();
+}
+
+bool QmlCppFollowSymbolPlugin::resolveObjectPropertyTarget(const QTextCursor& cursor,
+                                                           const RegistrationIndex& index,
+                                                           QString* filePath, int* line,
+                                                           int* column)
+{
+    const QString lineText = cursor.block().text();
+    const int columnNumber = cursor.columnNumber();
+    QString receiver;
+    QString member;
+    if (findMemberAccess(lineText, columnNumber, &receiver, &member)) {
+        return false;
+    }
+    const QString propertyName = wordAt(lineText, columnNumber);
+    if (propertyName.isEmpty()) {
+        return false;
+    }
+    int tokenEnd = columnNumber;
+    if (tokenEnd > lineText.size()) {
+        tokenEnd = lineText.size();
+    }
+    while (tokenEnd < lineText.size()
+           && (lineText.at(tokenEnd).isLetterOrNumber()
+               || lineText.at(tokenEnd) == QLatin1Char('_'))) {
+        ++tokenEnd;
+    }
+    while (tokenEnd < lineText.size() && lineText.at(tokenEnd).isSpace()) {
+        ++tokenEnd;
+    }
+    if (tokenEnd >= lineText.size() || lineText.at(tokenEnd) != QLatin1Char(':')) {
+        return false;
+    }
+    const QString objectType = findEnclosingObjectType(cursor);
+    if (objectType.isEmpty()) {
+        return false;
+    }
+    QString className;
+    if (!resolveReceiverClass(index, objectType, &className)) {
+        return false;
+    }
+    QString classFile = index.filePathFor(className);
+    if (classFile.isEmpty()) {
+        QString classFilePath;
+        int classLine = 0;
+        int classColumn = 0;
+        if (findClassInCodeModel(className, &classFilePath, &classLine, &classColumn)) {
+            classFile = classFilePath;
+        }
+    }
+    if (classFile.isEmpty()) {
+        return false;
+    }
+    QString typeName;
+    int propertyLine = 0;
+    int propertyColumn = 0;
+    if (!findPropertyInFile(classFile, className, propertyName, &typeName,
+                            &propertyLine, &propertyColumn)) {
+        return false;
+    }
+    *filePath = classFile;
+    *line = propertyLine;
+    *column = propertyColumn;
+    return true;
+}
+
 bool QmlCppFollowSymbolPlugin::resolveTarget(const QTextCursor& cursor,
                                              const RegistrationIndex& index,
                                              QString* filePath, int* line,
                                              int* column)
 {
     if (resolveMemberTarget(cursor, index, filePath, line, column)) {
+        return true;
+    }
+    if (resolveSignalTarget(cursor, index, filePath, line, column)) {
+        return true;
+    }
+    if (resolveObjectPropertyTarget(cursor, index, filePath, line, column)) {
         return true;
     }
     const QString token = wordAt(cursor.block().text(), cursor.columnNumber());
@@ -1515,7 +1699,8 @@ void QmlCppFollowSymbolPlugin::followSymbol(const QTextCursor& cursor)
                      qPrintable(receiver), qPrintable(member),
                      qPrintable(methodFile), methodLine);
             Core::EditorManager::openEditorAt(
-                Utils::Link(Utils::FilePath::fromString(methodFile), methodLine, methodColumn));
+                Utils::Link(Utils::FilePath::fromString(methodFile), methodLine,
+                            qMax(0, methodColumn - 1)));
             return;
         }
         QString receiverClass;
@@ -1523,8 +1708,31 @@ void QmlCppFollowSymbolPlugin::followSymbol(const QTextCursor& cursor)
         qWarning("[QmlCppFollowSymbol] member miss receiver=%s member=%s receiverClass=%s",
                  qPrintable(receiver), qPrintable(member), qPrintable(receiverClass));
     }
+    QString signalFile;
+    int signalLine = 0;
+    int signalColumn = 0;
+    if (resolveSignalTarget(cursor, *index, &signalFile, &signalLine, &signalColumn)) {
+        qWarning("[QmlCppFollowSymbol] HIT signal %s -> %s:%d",
+                 qPrintable(token), qPrintable(signalFile), signalLine);
+        Core::EditorManager::openEditorAt(
+            Utils::Link(Utils::FilePath::fromString(signalFile), signalLine,
+                        qMax(0, signalColumn - 1)));
+        return;
+    }
+    QString objectPropertyFile;
+    int objectPropertyLine = 0;
+    int objectPropertyColumn = 0;
+    if (resolveObjectPropertyTarget(cursor, *index, &objectPropertyFile, &objectPropertyLine,
+                                    &objectPropertyColumn)) {
+        qWarning("[QmlCppFollowSymbol] HIT object property %s -> %s:%d",
+                 qPrintable(token), qPrintable(objectPropertyFile), objectPropertyLine);
+        Core::EditorManager::openEditorAt(
+            Utils::Link(Utils::FilePath::fromString(objectPropertyFile), objectPropertyLine,
+                        qMax(0, objectPropertyColumn - 1)));
+        return;
+    }
     const QString className = index->classNameFor(token);
-    const QString headerPath = index->filePathFor(className);
+    QString headerPath = index->filePathFor(className);
     const QString symbolName = index->symbolNameFor(token);
     const QString symbolFilePath = index->symbolFilePathFor(token);
     const int symbolLine = index->symbolLineFor(token);
@@ -1540,118 +1748,47 @@ void QmlCppFollowSymbolPlugin::followSymbol(const QTextCursor& cursor)
         return;
     }
     if (!className.isEmpty()) {
-        if (findInCodeModel(className)) {
-            return;
-        }
-        if (headerPath.isEmpty()) {
-            qWarning("[QmlCppFollowSymbol] no header path, fallback");
-            fallbackToBuiltin();
-            return;
-        }
-    } else {
-        QString targetFile;
-        int targetLine = 0;
-        int targetColumn = 0;
-        if (findSymbolInCodeModel(symbolName, symbolFilePath,
-                                  &targetFile, &targetLine, &targetColumn)) {
+        QString codeModelFile;
+        int codeModelLine = 0;
+        int codeModelColumn = 0;
+        if (locateClassWithCodeModel(className, &codeModelFile, &codeModelLine,
+                                     &codeModelColumn)) {
             Core::EditorManager::openEditorAt(
-                Utils::Link(Utils::FilePath::fromString(targetFile), targetLine, targetColumn));
+                Utils::Link(Utils::FilePath::fromString(codeModelFile), codeModelLine,
+                            qMax(0, codeModelColumn - 1)));
             return;
         }
-        if (findSymbolInFile(symbolFilePath, symbolName, &targetLine, &targetColumn)) {
-            qWarning("[QmlCppFollowSymbol] HIT symbol file %s -> %s:%d",
-                     qPrintable(symbolName), qPrintable(symbolFilePath), targetLine);
-            Core::EditorManager::openEditorAt(
-                Utils::Link(Utils::FilePath::fromString(symbolFilePath), targetLine, targetColumn));
-            return;
-        }
-        if (!symbolFilePath.isEmpty() && symbolLine > 0) {
-            qWarning("[QmlCppFollowSymbol] HIT registration %s -> %s:%d",
-                     qPrintable(symbolName), qPrintable(symbolFilePath), symbolLine);
-            Core::EditorManager::openEditorAt(
-                Utils::Link(Utils::FilePath::fromString(symbolFilePath), symbolLine, 1));
-            return;
-        }
-        qWarning("[QmlCppFollowSymbol] symbol target not found, fallback");
+        qWarning("[QmlCppFollowSymbol] class target not found, fallback");
         fallbackToBuiltin();
         return;
     }
 
-    const Utils::FilePath filePath = Utils::FilePath::fromString(headerPath);
-    LanguageClient::Client* client = findClient(project, filePath);
-    qWarning("[QmlCppFollowSymbol] client=%p reachable=%d state=%d",
-             static_cast<void*>(client), client ? client->reachable() : -1,
-             client ? static_cast<int>(client->state()) : -1);
-    if (!client || !client->reachable()) {
-        qWarning("[QmlCppFollowSymbol] no reachable clangd client, fallback");
-        fallbackToBuiltin();
+    QString targetFile;
+    int targetLine = 0;
+    int targetColumn = 0;
+    if (findSymbolInCodeModel(symbolName, symbolFilePath,
+                              &targetFile, &targetLine, &targetColumn)) {
+        Core::EditorManager::openEditorAt(
+            Utils::Link(Utils::FilePath::fromString(targetFile), targetLine,
+                        qMax(0, targetColumn - 1)));
         return;
     }
-
-    const LanguageServerProtocol::DocumentUri uri = client->hostPathToServerUri(filePath);
-    QFile file(filePath.toString());
-    if (file.open(QIODevice::ReadOnly | QIODevice::Text)) {
-        LanguageServerProtocol::TextDocumentItem item;
-        item.setUri(uri);
-        item.setLanguageId("cpp");
-        item.setVersion(1);
-        item.setText(QString::fromUtf8(file.readAll()));
-        client->sendMessage(LanguageServerProtocol::DidOpenTextDocumentNotification(
-            LanguageServerProtocol::DidOpenTextDocumentParams(item)));
-        qWarning("[QmlCppFollowSymbol] sent didOpen chars=%d", item.text().size());
-    } else {
-        qWarning("[QmlCppFollowSymbol] cannot open header file");
+    if (findSymbolInFile(symbolFilePath, symbolName, &targetLine, &targetColumn)) {
+        qWarning("[QmlCppFollowSymbol] HIT symbol file %s -> %s:%d",
+                 qPrintable(symbolName), qPrintable(symbolFilePath), targetLine);
+        Core::EditorManager::openEditorAt(
+            Utils::Link(Utils::FilePath::fromString(symbolFilePath), targetLine,
+                        qMax(0, targetColumn - 1)));
+        return;
     }
-    LanguageClient::DocumentSymbolCache* cache = client->documentSymbolCache();
-    qWarning("[QmlCppFollowSymbol] requestSymbols uri=%s elapsed=%lld ms",
-             qPrintable(uri.toString()), static_cast<long long>(mFollowTimer.elapsed()));
-    connect(cache, &LanguageClient::DocumentSymbolCache::gotSymbols, this,
-            [this, className, client](const LanguageServerProtocol::DocumentUri& gotUri,
-                                      const LanguageServerProtocol::DocumentSymbolsResult& symbols) {
-                handleSymbols(gotUri, symbols, className, client);
-            },
-            Qt::SingleShotConnection);
-    cache->requestSymbols(uri, LanguageClient::Schedule::Now);
-}
-
-void QmlCppFollowSymbolPlugin::handleSymbols(
-    const LanguageServerProtocol::DocumentUri& uri,
-    const LanguageServerProtocol::DocumentSymbolsResult& symbols,
-    const QString& className,
-    LanguageClient::Client* client)
-{
-    qWarning("[QmlCppFollowSymbol] handleSymbols className=%s index=%zu elapsed=%lld ms",
-             qPrintable(className), symbols.index(), static_cast<long long>(mFollowTimer.elapsed()));
-    if (const auto* infos = std::get_if<QList<LanguageServerProtocol::SymbolInformation>>(&symbols)) {
-        qWarning("[QmlCppFollowSymbol] SymbolInformation count=%d", infos->size());
-        for (const LanguageServerProtocol::SymbolInformation& info : *infos) {
-            if (info.name() == className && info.location().isValid()) {
-                const Utils::Link link = info.location().toLink(client->hostPathMapper());
-                qWarning("[QmlCppFollowSymbol] HIT SymbolInformation %s -> %s:%d",
-                         qPrintable(info.name()),
-                         qPrintable(link.targetFilePath.toString()), link.target.line);
-                Core::EditorManager::openEditorAt(link);
-                return;
-            }
-        }
-    } else if (const auto* docs = std::get_if<QList<LanguageServerProtocol::DocumentSymbol>>(&symbols)) {
-        qWarning("[QmlCppFollowSymbol] DocumentSymbol count=%d", docs->size());
-        for (const LanguageServerProtocol::DocumentSymbol& symbol : *docs) {
-            if (symbol.name() == className) {
-                const LanguageServerProtocol::Position pos = symbol.range().start();
-                const Utils::FilePath path = client->serverUriToHostPath(uri);
-                qWarning("[QmlCppFollowSymbol] HIT DocumentSymbol %s -> %s:%d",
-                         qPrintable(symbol.name()), qPrintable(path.toString()), pos.line() + 1);
-                Core::EditorManager::openEditorAt(
-                    Utils::Link(path, pos.line() + 1, pos.character() + 1));
-                return;
-            }
-        }
-    } else {
-        qWarning("[QmlCppFollowSymbol] result is null (clangd returned no symbols)");
+    if (!symbolFilePath.isEmpty() && symbolLine > 0) {
+        qWarning("[QmlCppFollowSymbol] HIT registration %s -> %s:%d",
+                 qPrintable(symbolName), qPrintable(symbolFilePath), symbolLine);
+        Core::EditorManager::openEditorAt(
+            Utils::Link(Utils::FilePath::fromString(symbolFilePath), symbolLine, 0));
+        return;
     }
-
-    qWarning("[QmlCppFollowSymbol] symbol not found, fallback");
+    qWarning("[QmlCppFollowSymbol] symbol target not found, fallback");
     fallbackToBuiltin();
 }
 

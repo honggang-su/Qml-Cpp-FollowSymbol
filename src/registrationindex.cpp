@@ -131,6 +131,16 @@ void RegistrationIndex::updateFile(const QString& filePath, const QString& conte
     rebuildQmlMappings();
 
     const QSet<QString> classNames = registeredClassNames(mQmlNameToClassName);
+    QSet<QString> missingClasses;
+    for (const QString& className : classNames) {
+        if (!mClassNameToFilePath.contains(className)
+            && !mDeclarationScanAttempted.contains(className)) {
+            missingClasses.insert(className);
+        }
+    }
+    if (!missingClasses.isEmpty()) {
+        scanMissingDeclarations(missingClasses);
+    }
     QSet<QString> declaredClasses;
     if (!classNames.isEmpty()
         && containsAnyClassName(content.toUtf8(), classNameBytes(classNames))) {
@@ -147,6 +157,7 @@ void RegistrationIndex::updateFile(const QString& filePath, const QString& conte
         if (!declaredClasses.contains(className)
             && mClassNameToFilePath.value(className) == normalized) {
             mClassNameToFilePath.remove(className);
+            mDeclarationScanAttempted.remove(className);
         }
     }
     for (const QString& className : declaredClasses) {
@@ -203,6 +214,7 @@ void RegistrationIndex::clear(void)
     mQmlNameToSymbolFile.clear();
     mQmlNameToSymbolLine.clear();
     mStringMacros.clear();
+    mDeclarationScanAttempted.clear();
 }
 
 QString RegistrationIndex::classNameFor(const QString& qmlName) const
@@ -408,11 +420,50 @@ void RegistrationIndex::rebuildQmlMappings(void)
     const QSet<QString> classNames = registeredClassNames(mQmlNameToClassName);
     for (auto it = mClassNameToFilePath.begin(); it != mClassNameToFilePath.end();) {
         if (!classNames.contains(it.key())) {
+            mDeclarationScanAttempted.remove(it.key());
             it = mClassNameToFilePath.erase(it);
         } else {
             ++it;
         }
     }
+}
+
+void RegistrationIndex::scanMissingDeclarations(const QSet<QString>& classNames)
+{
+    for (const QString& className : classNames) {
+        mDeclarationScanAttempted.insert(className);
+    }
+    if (classNames.isEmpty() || mProjectPath.isEmpty()) {
+        return;
+    }
+    const QList<QByteArray> nameBytes = classNameBytes(classNames);
+    QStringList nameFilters;
+    nameFilters << "*.cpp" << "*.h" << "*.hpp" << "*.cc" << "*.cxx";
+    QDirIterator it(mProjectPath, nameFilters,
+                    QDir::Files | QDir::NoSymLinks | QDir::Readable,
+                    QDirIterator::Subdirectories);
+    while (it.hasNext()) {
+        const QString filePath = normalizedFilePath(it.next());
+        QFile file(filePath);
+        if (!file.open(QIODevice::ReadOnly)) {
+            continue;
+        }
+        const QByteArray bytes = file.readAll();
+        if (!containsAnyClassName(bytes, nameBytes)) {
+            continue;
+        }
+        QSet<QString> declaredClasses;
+        scanClassDeclarations(QString::fromUtf8(bytes), classNames, &declaredClasses);
+        if (declaredClasses.isEmpty()) {
+            continue;
+        }
+        QSet<QString>& fileDeclared = mDeclaredClassesByFile[filePath];
+        for (const QString& className : declaredClasses) {
+            fileDeclared.insert(className);
+            mClassNameToFilePath.insert(className, filePath);
+        }
+    }
+    qWarning("[QmlCppFollowSymbol] index rescan declarations classes=%d", classNames.size());
 }
 
 QSet<QString> RegistrationIndex::registeredClassNames(

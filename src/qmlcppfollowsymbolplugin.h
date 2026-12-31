@@ -18,15 +18,6 @@ class QMouseEvent;
 class QTimer;
 class QTextCursor;
 
-namespace LanguageServerProtocol {
-class DocumentUri;
-class DocumentSymbolsResult;
-}  // namespace LanguageServerProtocol
-
-namespace LanguageClient {
-class Client;
-}  // namespace LanguageClient
-
 namespace Utils {
 class FilePath;
 }  // namespace Utils
@@ -67,11 +58,11 @@ protected:
 
 private:
     QString wordAt(const QString& line, int column) const;
-    LanguageClient::Client* findClient(ProjectExplorer::Project* project,
-                                       const Utils::FilePath& filePath) const;
     bool findInCodeModel(const QString& className);
     bool findClassInCodeModel(const QString& className, QString* filePath,
                               int* line, int* column) const;
+    bool locateClassWithCodeModel(const QString& className, QString* filePath,
+                                  int* line, int* column);
     bool findSymbolInCodeModel(const QString& symbolName, const QString& preferredFilePath,
                                QString* filePath, int* line, int* column,
                                bool verbose = true) const;
@@ -107,6 +98,13 @@ private:
     QString simpleTypeName(const QString& typeName) const;
     bool resolveMemberTarget(const QTextCursor& cursor, const RegistrationIndex& index,
                              QString* filePath, int* line, int* column);
+    QString signalNameFromHandler(const QString& token) const;
+    QString findConnectionsTarget(const QTextCursor& cursor) const;
+    QString findEnclosingObjectType(const QTextCursor& cursor) const;
+    bool resolveSignalTarget(const QTextCursor& cursor, const RegistrationIndex& index,
+                             QString* filePath, int* line, int* column);
+    bool resolveObjectPropertyTarget(const QTextCursor& cursor, const RegistrationIndex& index,
+                                     QString* filePath, int* line, int* column);
     bool resolveTarget(const QTextCursor& cursor, const RegistrationIndex& index,
                        QString* filePath, int* line, int* column);
     bool handleHoverMouseMove(QObject* watched, const QMouseEvent* event);
@@ -121,10 +119,6 @@ private:
     ProjectExplorer::Project* findProjectForFile(const Utils::FilePath& filePath) const;
     void followSymbol(void);
     void followSymbol(const QTextCursor& cursor);
-    void handleSymbols(const LanguageServerProtocol::DocumentUri& uri,
-                       const LanguageServerProtocol::DocumentSymbolsResult& symbols,
-                       const QString& className,
-                       LanguageClient::Client* client);
     void fallbackToBuiltin(void);
     void initializeProjectIndex(ProjectExplorer::Project* project);
     void removeProjectIndex(ProjectExplorer::Project* project);

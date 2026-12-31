@@ -42,6 +42,7 @@ private:
     void scanClassDeclarations(const QString& content, const QSet<QString>& classNames,
                                QSet<QString>* declaredClasses) const;
     void rebuildQmlMappings(void);
+    void scanMissingDeclarations(const QSet<QString>& classNames);
     static QSet<QString> registeredClassNames(const QHash<QString, QString>& qmlNameToClassName);
     static QList<QByteArray> classNameBytes(const QSet<QString>& classNames);
     static bool containsAnyClassName(const QByteArray& content,
@@ -62,6 +63,7 @@ private:
     QHash<QString, QString> mQmlNameToSymbolFile;
     QHash<QString, int> mQmlNameToSymbolLine;
     QHash<QString, QString> mStringMacros;
+    QSet<QString> mDeclarationScanAttempted;
 };
 
 #endif // REGISTRATIONINDEX_H
