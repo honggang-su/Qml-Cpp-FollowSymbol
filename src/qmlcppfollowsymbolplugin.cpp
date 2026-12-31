@@ -1035,6 +1035,219 @@ bool QmlCppFollowSymbolPlugin::findPropertyInFile(const QString& filePath,
     return findPropertyInContent(content, className, propertyName, typeName, line, column);
 }
 
+bool QmlCppFollowSymbolPlugin::findEnumValueInFile(const QString& filePath,
+                                                  const QString& className,
+                                                  const QString& enumTypeName,
+                                                  const QString& enumValue,
+                                                  int* line, int* column) const
+{
+    if (filePath.isEmpty() || enumValue.isEmpty()) {
+        return false;
+    }
+    QFile file(filePath);
+    if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) {
+        return false;
+    }
+    const QString content = QString::fromUtf8(file.readAll());
+    return findEnumValueInContent(content, className, enumTypeName, enumValue, line, column);
+}
+
+bool QmlCppFollowSymbolPlugin::findEnumValueInContent(const QString& content,
+                                                      const QString& className,
+                                                      const QString& enumTypeName,
+                                                      const QString& enumValue,
+                                                      int* line, int* column) const
+{
+    *line = 0;
+    *column = 0;
+    const QString masked = maskedCode(content);
+    const auto positionAtOffset = [&](int offset) {
+        *line = masked.left(offset).count(QLatin1Char('\n')) + 1;
+        const int lineStart = masked.lastIndexOf(QLatin1Char('\n'), offset - 1) + 1;
+        *column = offset - lineStart + 1;
+    };
+
+    int bodyStart = 0;
+    int bodyEnd = masked.size();
+    if (!className.isEmpty()) {
+        const QRegularExpression classRegExp(
+            QStringLiteral("\\b(?:class|struct)\\s+") + QRegularExpression::escape(className)
+            + QStringLiteral("\\b"));
+        bool foundBody = false;
+        QRegularExpressionMatchIterator classMatches = classRegExp.globalMatch(masked);
+        while (classMatches.hasNext()) {
+            const QRegularExpressionMatch classMatch = classMatches.next();
+            int pos = classMatch.capturedEnd();
+            while (pos < masked.size() && masked.at(pos).isSpace()) {
+                ++pos;
+            }
+            if (pos >= masked.size() || masked.at(pos) == QLatin1Char(';')) {
+                continue;
+            }
+            const int openBrace = masked.indexOf(QLatin1Char('{'), pos);
+            const int semicolon = masked.indexOf(QLatin1Char(';'), pos);
+            if (openBrace < 0 || (semicolon >= 0 && semicolon < openBrace)) {
+                continue;
+            }
+            int depth = 1;
+            int closeBrace = openBrace + 1;
+            for (; closeBrace < masked.size(); ++closeBrace) {
+                const QChar ch = masked.at(closeBrace);
+                if (ch == QLatin1Char('{')) {
+                    ++depth;
+                } else if (ch == QLatin1Char('}')) {
+                    --depth;
+                    if (depth == 0) {
+                        break;
+                    }
+                }
+            }
+            if (depth != 0) {
+                continue;
+            }
+            bodyStart = openBrace + 1;
+            bodyEnd = closeBrace;
+            foundBody = true;
+            break;
+        }
+        if (!foundBody) {
+            return false;
+        }
+    }
+
+    const QString body = masked.mid(bodyStart, bodyEnd - bodyStart);
+    static const QRegularExpression enumRegExp(
+        QStringLiteral("\\benum\\s+(?:(?:class|struct)\\s+)?([A-Za-z_][A-Za-z0-9_]*)?[^;{]*\\{"));
+    static const QRegularExpression itemRegExp(
+        QStringLiteral("^\\s*([A-Za-z_][A-Za-z0-9_]*)\\s*(?:=|$)"));
+
+    QRegularExpressionMatchIterator enumMatches = enumRegExp.globalMatch(body);
+    while (enumMatches.hasNext()) {
+        const QRegularExpressionMatch enumMatch = enumMatches.next();
+        const QString currentEnumName = enumMatch.captured(1);
+        const int openBrace = enumMatch.capturedEnd() - 1;
+        int depth = 1;
+        int closeBrace = openBrace + 1;
+        for (; closeBrace < body.size(); ++closeBrace) {
+            const QChar ch = body.at(closeBrace);
+            if (ch == QLatin1Char('{')) {
+                ++depth;
+            } else if (ch == QLatin1Char('}')) {
+                --depth;
+                if (depth == 0) {
+                    break;
+                }
+            }
+        }
+        if (depth != 0) {
+            continue;
+        }
+        if (!enumTypeName.isEmpty() && currentEnumName != enumTypeName) {
+            continue;
+        }
+        if (enumTypeName.isEmpty() && !currentEnumName.isEmpty()
+            && currentEnumName == enumValue) {
+            positionAtOffset(bodyStart + enumMatch.capturedStart(1));
+            return true;
+        }
+
+        int itemStart = openBrace + 1;
+        int nestedDepth = 0;
+        for (int i = openBrace + 1; i <= closeBrace; ++i) {
+            const QChar ch = body.at(i);
+            if (ch == QLatin1Char('(') || ch == QLatin1Char('[') || ch == QLatin1Char('{')) {
+                ++nestedDepth;
+            } else if (ch == QLatin1Char(')') || ch == QLatin1Char(']')
+                       || ch == QLatin1Char('}')) {
+                if (nestedDepth > 0) {
+                    --nestedDepth;
+                }
+            }
+            if ((ch == QLatin1Char(',') && nestedDepth == 0) || i == closeBrace) {
+                const QString item = body.mid(itemStart, i - itemStart);
+                const QRegularExpressionMatch itemMatch = itemRegExp.match(item);
+                if (itemMatch.hasMatch()
+                    && itemMatch.captured(1) == enumValue) {
+                    positionAtOffset(bodyStart + itemStart
+                                     + itemMatch.capturedStart(1));
+                    return true;
+                }
+                itemStart = i + 1;
+            }
+        }
+    }
+    return false;
+}
+
+bool QmlCppFollowSymbolPlugin::resolveEnumTarget(const QStringList& chain,
+                                                 const RegistrationIndex& index,
+                                                 QString* filePath, int* line,
+                                                 int* column) const
+{
+    if (chain.size() < 2) {
+        return false;
+    }
+    QString currentClass;
+    if (!resolveReceiverClass(index, chain.first(), &currentClass)) {
+        return false;
+    }
+    QString enumTypeName;
+    for (int i = 1; i < chain.size() - 1; ++i) {
+        QString classFile = index.filePathFor(currentClass);
+        if (classFile.isEmpty()) {
+            QString classFilePath;
+            int classLine = 0;
+            int classColumn = 0;
+            if (findClassInCodeModel(currentClass, &classFilePath, &classLine, &classColumn)) {
+                classFile = classFilePath;
+            }
+        }
+        if (classFile.isEmpty()) {
+            return false;
+        }
+        const QString& segment = chain.at(i);
+        QString typeName;
+        int propertyLine = 0;
+        int propertyColumn = 0;
+        if (findPropertyInFile(classFile, currentClass, segment, &typeName,
+                               &propertyLine, &propertyColumn)) {
+            currentClass = simpleTypeName(typeName);
+            enumTypeName.clear();
+            if (currentClass.isEmpty()) {
+                return false;
+            }
+        } else {
+            enumTypeName = segment;
+        }
+    }
+
+    QString classFile = index.filePathFor(currentClass);
+    if (classFile.isEmpty()) {
+        QString classFilePath;
+        int classLine = 0;
+        int classColumn = 0;
+        if (findClassInCodeModel(currentClass, &classFilePath, &classLine, &classColumn)) {
+            classFile = classFilePath;
+        }
+    }
+    if (classFile.isEmpty()) {
+        return false;
+    }
+
+    const QString& enumValue = chain.last();
+    if (findEnumValueInFile(classFile, currentClass, enumTypeName, enumValue, line, column)
+        || (!enumTypeName.isEmpty()
+            && findEnumValueInFile(classFile, currentClass, QString(), enumValue,
+                                  line, column))) {
+        *filePath = classFile;
+        qWarning("[QmlCppFollowSymbol] HIT enum %s -> %s:%d",
+                 qPrintable(chain.join(QLatin1Char('.'))),
+                 qPrintable(classFile), *line);
+        return true;
+    }
+    return false;
+}
+
 bool QmlCppFollowSymbolPlugin::resolvePropertyTarget(const QStringList& chain,
                                                      const RegistrationIndex& index,
                                                      QString* filePath, int* line,
@@ -1098,9 +1311,11 @@ bool QmlCppFollowSymbolPlugin::resolveMemberTarget(const QTextCursor& cursor,
     }
     if (!isMemberCall(lineText, cursor.columnNumber())) {
         QStringList chain;
-        if (findMemberChain(lineText, cursor.columnNumber(), &chain)
-            && resolvePropertyTarget(chain, index, filePath, line, column)) {
-            return true;
+        if (findMemberChain(lineText, cursor.columnNumber(), &chain)) {
+            if (resolveEnumTarget(chain, index, filePath, line, column)
+                || resolvePropertyTarget(chain, index, filePath, line, column)) {
+                return true;
+            }
         }
     }
     QString receiverClass;

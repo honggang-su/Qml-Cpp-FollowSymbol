@@ -43,6 +43,7 @@ void RegistrationIndex::scanProject(const QString& projectPath)
         }
         if (!bytes.contains("qmlRegisterType")
             && !bytes.contains("qmlRegisterSingletonInstance")
+            && !bytes.contains("qmlRegisterUncreatableType")
             && !bytes.contains("setContextProperty")
             && !bytes.contains("addImageProvider")) {
             continue;
@@ -281,7 +282,7 @@ void RegistrationIndex::scanFileContent(const QString& content,
                                         FileRegistration* registration) const
 {
     static const QRegularExpression typeRegExp(
-        QStringLiteral("qmlRegister(?:Type|SingletonInstance)\\s*<\\s*([A-Za-z_][A-Za-z0-9_:]*)\\s*>\\s*\\(([^;]*)\\)"));
+        QStringLiteral("qmlRegister(?:Type|SingletonInstance|UncreatableType)\\s*<\\s*([A-Za-z_][A-Za-z0-9_:]*)\\s*>\\s*\\(([^;]*)\\)"));
     static const QRegularExpression stringRegExp(QStringLiteral("\"([A-Za-z_][A-Za-z0-9_]*)\""));
     static const QRegularExpression contextPropertyRegExp(
         QStringLiteral("setContextProperty\\s*\\(\\s*(?:(?:QStringLiteral|QLatin1String|QString)\\s*\\(\\s*)?\"([^\"]+)\"\\s*\\)?\\s*,\\s*([^;]+?)\\s*\\)\\s*;"));
@@ -500,6 +501,7 @@ bool RegistrationIndex::containsRegistrationSyntax(const QString& content)
 {
     return content.contains(QLatin1String("qmlRegisterType"))
         || content.contains(QLatin1String("qmlRegisterSingletonInstance"))
+        || content.contains(QLatin1String("qmlRegisterUncreatableType"))
         || content.contains(QLatin1String("setContextProperty"))
         || content.contains(QLatin1String("addImageProvider"));
 }

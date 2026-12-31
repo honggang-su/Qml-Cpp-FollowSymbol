@@ -91,6 +91,14 @@ private:
     bool findPropertyInFile(const QString& filePath, const QString& className,
                             const QString& propertyName, QString* typeName,
                             int* line, int* column) const;
+    bool findEnumValueInFile(const QString& filePath, const QString& className,
+                             const QString& enumTypeName, const QString& enumValue,
+                             int* line, int* column) const;
+    bool findEnumValueInContent(const QString& content, const QString& className,
+                                const QString& enumTypeName, const QString& enumValue,
+                                int* line, int* column) const;
+    bool resolveEnumTarget(const QStringList& chain, const RegistrationIndex& index,
+                           QString* filePath, int* line, int* column) const;
     bool findPropertyInContent(const QString& content, const QString& className,
                                const QString& propertyName, QString* typeName,
                                int* line, int* column) const;
