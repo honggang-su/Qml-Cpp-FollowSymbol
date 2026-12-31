@@ -7,10 +7,13 @@
 #include <QAction>
 #include <QElapsedTimer>
 #include <QHash>
+#include <QPointer>
+#include <QPoint>
 #include <QSet>
 #include <QSharedPointer>
 #include <QString>
 
+class QMouseEvent;
 class QTimer;
 class QTextCursor;
 
@@ -30,6 +33,10 @@ class FilePath;
 namespace ProjectExplorer {
 class Project;
 }  // namespace ProjectExplorer
+
+namespace TextEditor {
+class TextEditorWidget;
+}  // namespace TextEditor
 
 namespace CPlusPlus {
 class Symbol;
@@ -62,13 +69,42 @@ private:
     LanguageClient::Client* findClient(ProjectExplorer::Project* project,
                                        const Utils::FilePath& filePath) const;
     bool findInCodeModel(const QString& className);
+    bool findClassInCodeModel(const QString& className, QString* filePath,
+                              int* line, int* column) const;
     bool findSymbolInCodeModel(const QString& symbolName, const QString& preferredFilePath,
-                               QString* filePath, int* line, int* column) const;
+                               QString* filePath, int* line, int* column,
+                               bool verbose = true) const;
     bool searchSymbol(CPlusPlus::Symbol* symbol, const QString& symbolName,
                       const QString& preferredFilePath, QString* filePath,
-                      int* line, int* column) const;
+                      int* line, int* column, QString* typeName) const;
     bool findSymbolInFile(const QString& filePath, const QString& symbolName,
                           int* line, int* column) const;
+    bool findSymbolTypeName(const QString& symbolName, const QString& preferredFilePath,
+                            QString* typeName) const;
+    QString symbolTypeName(CPlusPlus::Symbol* symbol) const;
+    int wordStartAt(const QString& line, int column) const;
+    bool findMemberAccess(const QString& line, int column, QString* receiver,
+                          QString* member) const;
+    bool resolveReceiverClass(const RegistrationIndex& index, const QString& receiver,
+                              QString* className) const;
+    QString findVariableTypeInFile(const QString& filePath, const QString& symbolName) const;
+    bool findMethodInClass(const QString& className, const QString& methodName,
+                           QString* filePath, int* line, int* column) const;
+    bool findMethodInFile(const QString& filePath, const QString& methodName,
+                          int* line, int* column) const;
+    bool resolveMemberTarget(const QTextCursor& cursor, const RegistrationIndex& index,
+                             QString* filePath, int* line, int* column);
+    bool resolveTarget(const QTextCursor& cursor, const RegistrationIndex& index,
+                       QString* filePath, int* line, int* column);
+    bool handleHoverMouseMove(QObject* watched, const QMouseEvent* event);
+    void handleHoverModifierChanged(bool ctrlDown);
+    bool scheduleHoverUpdate(TextEditor::TextEditorWidget* editorWidget,
+                             const QPoint& viewportPos);
+    void flushHoverUpdate(void);
+    bool hoverTokenRange(const QTextCursor& cursor, int* documentStart,
+                         int* documentEnd) const;
+    void updateHoverLink(TextEditor::TextEditorWidget* editorWidget, const QTextCursor& cursor);
+    void clearHoverLink(const char* reason);
     ProjectExplorer::Project* findProjectForFile(const Utils::FilePath& filePath) const;
     void followSymbol(void);
     void followSymbol(const QTextCursor& cursor);
@@ -98,6 +134,16 @@ private:
     QHash<QString, QString> mPendingContents;
     QSet<QString> mPendingDiskFiles;
     QTimer* mRescanTimer;
+    QTimer* mHoverTimer;
+    QPointer<TextEditor::TextEditorWidget> mPendingHoverEditorWidget;
+    QPoint mPendingHoverViewportPos;
+    int mPendingHoverTokenStart;
+    int mPendingHoverTokenEnd;
+    QPointer<TextEditor::TextEditorWidget> mHoverEditorWidget;
+    int mHoverTokenStart;
+    int mHoverTokenEnd;
+    bool mHoverLinkShown;
+    bool mHoverOverrideCursor;
 };
 
 }  // namespace QmlCppFollowSymbol::Internal

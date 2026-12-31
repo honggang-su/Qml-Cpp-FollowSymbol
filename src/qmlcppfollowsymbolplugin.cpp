@@ -2,17 +2,23 @@
 #include "registrationindex.h"
 
 #include <QApplication>
+#include <QCursor>
 #include <QDebug>
 #include <QDir>
+#include <QEvent>
 #include <QFile>
 #include <QFileInfo>
 #include <QKeyEvent>
 #include <QMenu>
 #include <QMouseEvent>
+#include <QPointer>
 #include <QRegularExpression>
+#include <QTextCharFormat>
 #include <QTextCursor>
 #include <QTextDocument>
+#include <QTextEdit>
 #include <QTimer>
+#include <QWidget>
 
 #include <coreplugin/actionmanager/actioncontainer.h>
 #include <coreplugin/actionmanager/actionmanager.h>
@@ -20,6 +26,7 @@
 #include <coreplugin/coreconstants.h>
 #include <coreplugin/editormanager/editormanager.h>
 #include <coreplugin/icontext.h>
+#include <cplusplus/CoreTypes.h>
 #include <cplusplus/CppDocument.h>
 #include <cplusplus/Literals.h>
 #include <cplusplus/Scope.h>
@@ -37,7 +44,9 @@
 #include <texteditor/textdocument.h>
 #include <texteditor/texteditor.h>
 #include <texteditor/texteditorconstants.h>
+#include <texteditor/fontsettings.h>
 #include <utils/filepath.h>
+#include <utils/id.h>
 #include <utils/link.h>
 
 namespace QmlCppFollowSymbol::Constants {
@@ -45,6 +54,7 @@ namespace QmlCppFollowSymbol::Constants {
 // 注册索引由 RegistrationIndex 按文件增量维护（类型、上下文属性、图像提供者）。
 const char ACTION_ID[] = "QmlCppFollowSymbol.Action";
 const char MENU_ID[] = "QmlCppFollowSymbol.Menu";
+const char HOVER_LINK_ID[] = "QmlCppFollowSymbol.HoverLink";
 
 }  // namespace QmlCppFollowSymbol::Constants
 
@@ -55,6 +65,13 @@ QmlCppFollowSymbolPlugin::QmlCppFollowSymbolPlugin(void)
     , mOwnFollowAction(nullptr)
     , mLastInterceptMs(0)
     , mRescanTimer(new QTimer(this))
+    , mHoverTimer(new QTimer(this))
+    , mPendingHoverTokenStart(-1)
+    , mPendingHoverTokenEnd(-1)
+    , mHoverTokenStart(-1)
+    , mHoverTokenEnd(-1)
+    , mHoverLinkShown(false)
+    , mHoverOverrideCursor(false)
 {
     mInterceptTimer.start();
 }
@@ -80,6 +97,10 @@ void QmlCppFollowSymbolPlugin::initialize(void)
     mRescanTimer->setSingleShot(true);
     mRescanTimer->setInterval(300);
     connect(mRescanTimer, &QTimer::timeout, this, &QmlCppFollowSymbolPlugin::flushPendingRescans);
+
+    mHoverTimer->setSingleShot(true);
+    mHoverTimer->setInterval(0);
+    connect(mHoverTimer, &QTimer::timeout, this, &QmlCppFollowSymbolPlugin::flushHoverUpdate);
 
     ProjectExplorer::ProjectManager* projectManager = ProjectExplorer::ProjectManager::instance();
     connect(projectManager, &ProjectExplorer::ProjectManager::projectAdded,
@@ -119,12 +140,45 @@ void QmlCppFollowSymbolPlugin::extensionsInitialized(void)
 ExtensionSystem::IPlugin::ShutdownFlag QmlCppFollowSymbolPlugin::aboutToShutdown(void)
 {
     qApp->removeEventFilter(this);
+    clearHoverLink("shutdown");
     return SynchronousShutdown;
 }
 
 bool QmlCppFollowSymbolPlugin::eventFilter(QObject* watched, QEvent* event)
 {
     const QEvent::Type eventType = event->type();
+    if (eventType == QEvent::MouseMove) {
+        const QMouseEvent* mouseEvent = static_cast<const QMouseEvent*>(event);
+        if ((mouseEvent->modifiers() & Qt::ControlModifier) || mHoverEditorWidget != nullptr
+            || mHoverTimer->isActive()) {
+            if (handleHoverMouseMove(watched, mouseEvent)) {
+                return true;
+            }
+        }
+        return ExtensionSystem::IPlugin::eventFilter(watched, event);
+    }
+    if (eventType == QEvent::KeyPress || eventType == QEvent::KeyRelease) {
+        const QKeyEvent* keyEvent = static_cast<const QKeyEvent*>(event);
+        if (keyEvent->key() == Qt::Key_Control) {
+            handleHoverModifierChanged(eventType == QEvent::KeyPress);
+            return ExtensionSystem::IPlugin::eventFilter(watched, event);
+        }
+    }
+    if (eventType == QEvent::Leave) {
+        QWidget* widget = qobject_cast<QWidget*>(watched);
+        if (widget != nullptr) {
+            TextEditor::TextEditorWidget* hoverEditor = mHoverEditorWidget.data();
+            if (hoverEditor == nullptr) {
+                hoverEditor = mPendingHoverEditorWidget.data();
+            }
+            if (hoverEditor != nullptr && widget == hoverEditor->viewport()) {
+                mHoverTimer->stop();
+                mPendingHoverEditorWidget = nullptr;
+                clearHoverLink("leave");
+            }
+        }
+        return ExtensionSystem::IPlugin::eventFilter(watched, event);
+    }
     if (eventType == QEvent::ShortcutOverride || eventType == QEvent::KeyPress) {
         const QKeyEvent* keyEvent = static_cast<QKeyEvent*>(event);
         if (keyEvent->key() != Qt::Key_F2 || keyEvent->modifiers() != Qt::NoModifier) {
@@ -227,13 +281,14 @@ LanguageClient::Client* QmlCppFollowSymbolPlugin::findClient(
     return LanguageClient::LanguageClientManager::clientForFilePath(filePath);
 }
 
-bool QmlCppFollowSymbolPlugin::findInCodeModel(const QString& className)
+bool QmlCppFollowSymbolPlugin::findClassInCodeModel(const QString& className,
+                                                    QString* filePath, int* line,
+                                                    int* column) const
 {
-    QElapsedTimer searchTimer;
-    searchTimer.start();
+    filePath->clear();
+    *line = 0;
+    *column = 0;
     const CPlusPlus::Snapshot snapshot = CppEditor::CppModelManager::snapshot();
-    qWarning("[QmlCppFollowSymbol] code model snapshot size=%d",
-             snapshot.size());
     for (auto it = snapshot.begin(); it != snapshot.end(); ++it) {
         const CPlusPlus::Document::Ptr document = it.value();
         if (!document) {
@@ -250,14 +305,30 @@ bool QmlCppFollowSymbolPlugin::findInCodeModel(const QString& className)
             }
             const QString name = QString::fromUtf8(identifier->chars(), identifier->size());
             if (name == className) {
-                qWarning("[QmlCppFollowSymbol] HIT code model %s -> %s:%d elapsed=%lld ms",
-                         qPrintable(name), qPrintable(symbol->filePath().toString()),
-                         symbol->line(), static_cast<long long>(searchTimer.elapsed()));
-                Core::EditorManager::openEditorAt(
-                    Utils::Link(symbol->filePath(), symbol->line(), symbol->column()));
+                *filePath = symbol->filePath().toString();
+                *line = symbol->line();
+                *column = symbol->column();
                 return true;
             }
         }
+    }
+    return false;
+}
+
+bool QmlCppFollowSymbolPlugin::findInCodeModel(const QString& className)
+{
+    QElapsedTimer searchTimer;
+    searchTimer.start();
+    QString filePath;
+    int line = 0;
+    int column = 0;
+    if (findClassInCodeModel(className, &filePath, &line, &column)) {
+        qWarning("[QmlCppFollowSymbol] HIT code model %s -> %s:%d elapsed=%lld ms",
+                 qPrintable(className), qPrintable(filePath), line,
+                 static_cast<long long>(searchTimer.elapsed()));
+        Core::EditorManager::openEditorAt(
+            Utils::Link(Utils::FilePath::fromString(filePath), line, column));
+        return true;
     }
     qWarning("[QmlCppFollowSymbol] code model miss %s elapsed=%lld ms",
              qPrintable(className), static_cast<long long>(searchTimer.elapsed()));
@@ -267,7 +338,7 @@ bool QmlCppFollowSymbolPlugin::findInCodeModel(const QString& className)
 bool QmlCppFollowSymbolPlugin::findSymbolInCodeModel(const QString& symbolName,
                                                      const QString& preferredFilePath,
                                                      QString* filePath, int* line,
-                                                     int* column) const
+                                                     int* column, bool verbose) const
 {
     QElapsedTimer searchTimer;
     searchTimer.start();
@@ -282,28 +353,35 @@ bool QmlCppFollowSymbolPlugin::findSymbolInCodeModel(const QString& symbolName,
         }
         for (int i = 0; i < document->globalSymbolCount(); ++i) {
             if (searchSymbol(document->globalSymbolAt(i), symbolName, preferredFilePath,
-                             filePath, line, column)) {
-                qWarning("[QmlCppFollowSymbol] HIT symbol %s -> %s:%d elapsed=%lld ms",
-                         qPrintable(symbolName), qPrintable(*filePath), *line,
-                         static_cast<long long>(searchTimer.elapsed()));
+                             filePath, line, column, nullptr)) {
+                if (verbose) {
+                    qWarning("[QmlCppFollowSymbol] HIT symbol %s -> %s:%d elapsed=%lld ms",
+                             qPrintable(symbolName), qPrintable(*filePath), *line,
+                             static_cast<long long>(searchTimer.elapsed()));
+                }
                 return true;
             }
         }
     }
     if (!filePath->isEmpty()) {
-        qWarning("[QmlCppFollowSymbol] HIT symbol %s -> %s:%d elapsed=%lld ms",
-                 qPrintable(symbolName), qPrintable(*filePath), *line,
-                 static_cast<long long>(searchTimer.elapsed()));
+        if (verbose) {
+            qWarning("[QmlCppFollowSymbol] HIT symbol %s -> %s:%d elapsed=%lld ms",
+                     qPrintable(symbolName), qPrintable(*filePath), *line,
+                     static_cast<long long>(searchTimer.elapsed()));
+        }
         return true;
     }
-    qWarning("[QmlCppFollowSymbol] symbol miss %s elapsed=%lld ms",
-             qPrintable(symbolName), static_cast<long long>(searchTimer.elapsed()));
+    if (verbose) {
+        qWarning("[QmlCppFollowSymbol] symbol miss %s elapsed=%lld ms",
+                 qPrintable(symbolName), static_cast<long long>(searchTimer.elapsed()));
+    }
     return false;
 }
 
 bool QmlCppFollowSymbolPlugin::searchSymbol(CPlusPlus::Symbol* symbol, const QString& symbolName,
                                             const QString& preferredFilePath,
-                                            QString* filePath, int* line, int* column) const
+                                            QString* filePath, int* line, int* column,
+                                            QString* typeName) const
 {
     if (symbol == nullptr) {
         return false;
@@ -319,6 +397,9 @@ bool QmlCppFollowSymbolPlugin::searchSymbol(CPlusPlus::Symbol* symbol, const QSt
                 *filePath = candidatePath;
                 *line = symbol->line();
                 *column = symbol->column();
+                if (typeName != nullptr) {
+                    *typeName = symbolTypeName(symbol);
+                }
                 if (preferred) {
                     return true;
                 }
@@ -328,12 +409,75 @@ bool QmlCppFollowSymbolPlugin::searchSymbol(CPlusPlus::Symbol* symbol, const QSt
     if (const CPlusPlus::Scope* scope = symbol->asScope()) {
         for (int i = 0; i < scope->memberCount(); ++i) {
             if (searchSymbol(scope->memberAt(i), symbolName, preferredFilePath,
-                             filePath, line, column)) {
+                             filePath, line, column, typeName)) {
                 return true;
             }
         }
     }
     return false;
+}
+
+bool QmlCppFollowSymbolPlugin::findSymbolTypeName(const QString& symbolName,
+                                                  const QString& preferredFilePath,
+                                                  QString* typeName) const
+{
+    typeName->clear();
+    const CPlusPlus::Snapshot snapshot = CppEditor::CppModelManager::snapshot();
+    QString filePath;
+    int line = 0;
+    int column = 0;
+    for (auto it = snapshot.begin(); it != snapshot.end(); ++it) {
+        const CPlusPlus::Document::Ptr document = it.value();
+        if (!document) {
+            continue;
+        }
+        for (int i = 0; i < document->globalSymbolCount(); ++i) {
+            if (searchSymbol(document->globalSymbolAt(i), symbolName, preferredFilePath,
+                             &filePath, &line, &column, typeName)) {
+                return !typeName->isEmpty();
+            }
+        }
+    }
+    return !typeName->isEmpty();
+}
+
+QString QmlCppFollowSymbolPlugin::symbolTypeName(CPlusPlus::Symbol* symbol) const
+{
+    if (symbol == nullptr) {
+        return QString();
+    }
+    CPlusPlus::FullySpecifiedType type;
+    if (const CPlusPlus::Function* function = symbol->asFunction()) {
+        type = function->returnType();
+    } else {
+        type = symbol->type();
+    }
+    while (type.type() != nullptr) {
+        if (const CPlusPlus::PointerType* pointer = type->asPointerType()) {
+            type = pointer->elementType();
+            continue;
+        }
+        if (const CPlusPlus::ReferenceType* reference = type->asReferenceType()) {
+            type = reference->elementType();
+            continue;
+        }
+        if (const CPlusPlus::ArrayType* array = type->asArrayType()) {
+            type = array->elementType();
+            continue;
+        }
+        if (const CPlusPlus::NamedType* named = type->asNamedType()) {
+            const CPlusPlus::Name* name = named->name();
+            if (name != nullptr) {
+                const CPlusPlus::Identifier* identifier = name->identifier();
+                if (identifier != nullptr) {
+                    return QString::fromUtf8(identifier->chars(), identifier->size());
+                }
+            }
+            break;
+        }
+        break;
+    }
+    return QString();
 }
 
 bool QmlCppFollowSymbolPlugin::findSymbolInFile(const QString& filePath,
@@ -361,6 +505,532 @@ bool QmlCppFollowSymbolPlugin::findSymbolInFile(const QString& filePath,
     *line = content.left(offset).count(QLatin1Char('\n')) + 1;
     *column = offset - content.lastIndexOf(QLatin1Char('\n'), offset - 1);
     return true;
+}
+
+int QmlCppFollowSymbolPlugin::wordStartAt(const QString& line, int column) const
+{
+    static const QRegularExpression wordRegExp(QStringLiteral("[A-Za-z_][A-Za-z0-9_]*"));
+    QRegularExpressionMatchIterator matches = wordRegExp.globalMatch(line);
+    while (matches.hasNext()) {
+        const QRegularExpressionMatch match = matches.next();
+        if (column >= match.capturedStart() && column < match.capturedEnd()) {
+            return match.capturedStart();
+        }
+    }
+    return -1;
+}
+
+bool QmlCppFollowSymbolPlugin::findMemberAccess(const QString& line, int column,
+                                                QString* receiver, QString* member) const
+{
+    const int tokenStart = wordStartAt(line, column);
+    if (tokenStart < 0) {
+        return false;
+    }
+    int pos = tokenStart - 1;
+    while (pos >= 0 && line.at(pos).isSpace()) {
+        --pos;
+    }
+    if (pos < 0 || line.at(pos) != QLatin1Char('.')) {
+        return false;
+    }
+    --pos;
+    while (pos >= 0 && line.at(pos).isSpace()) {
+        --pos;
+    }
+    const int receiverEnd = pos + 1;
+    while (pos >= 0
+           && (line.at(pos).isLetterOrNumber() || line.at(pos) == QLatin1Char('_'))) {
+        --pos;
+    }
+    const int receiverStart = pos + 1;
+    if (receiverStart >= receiverEnd) {
+        return false;
+    }
+    *receiver = line.mid(receiverStart, receiverEnd - receiverStart);
+    *member = wordAt(line, column);
+    return !receiver->isEmpty() && !member->isEmpty();
+}
+
+bool QmlCppFollowSymbolPlugin::resolveReceiverClass(const RegistrationIndex& index,
+                                                    const QString& receiver,
+                                                    QString* className) const
+{
+    const QString registeredClass = index.classNameFor(receiver);
+    if (!registeredClass.isEmpty()) {
+        *className = registeredClass;
+        return true;
+    }
+    const QString symbolName = index.symbolNameFor(receiver);
+    if (symbolName.isEmpty()) {
+        return false;
+    }
+    const QString preferredFile = index.symbolFilePathFor(receiver);
+    QString typeName;
+    if (!findSymbolTypeName(symbolName, preferredFile, &typeName) || typeName.isEmpty()) {
+        typeName = findVariableTypeInFile(preferredFile, symbolName);
+    }
+    if (typeName.isEmpty()) {
+        return false;
+    }
+    *className = typeName;
+    return true;
+}
+
+QString QmlCppFollowSymbolPlugin::findVariableTypeInFile(const QString& filePath,
+                                                        const QString& symbolName) const
+{
+    if (filePath.isEmpty() || symbolName.isEmpty()) {
+        return QString();
+    }
+    QFile file(filePath);
+    if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) {
+        return QString();
+    }
+    const QString content = QString::fromUtf8(file.readAll());
+    static const QRegularExpression keywordRegExp(
+        QStringLiteral("^(?:return|new|delete|throw|case|else|if|while|for|switch|using|typedef|"
+                       "const|static|auto|extern|register|volatile|mutable|class|struct|typename|"
+                       "operator|sizeof|co_return|co_await|co_yield)$"));
+    const QRegularExpression pattern(
+        QStringLiteral("\\b([A-Za-z_][A-Za-z0-9_:]*)(?:\\s*[*&]+\\s*|\\s+)")
+        + QRegularExpression::escape(symbolName)
+        + QStringLiteral("\\b\\s*(?:;|=|\\{|\\(|,)"));
+    QRegularExpressionMatchIterator matches = pattern.globalMatch(content);
+    while (matches.hasNext()) {
+        const QRegularExpressionMatch match = matches.next();
+        const QString typeName = match.captured(1);
+        if (!keywordRegExp.match(typeName).hasMatch()) {
+            return typeName;
+        }
+    }
+    return QString();
+}
+
+bool QmlCppFollowSymbolPlugin::findMethodInClass(const QString& className,
+                                                 const QString& methodName,
+                                                 QString* filePath, int* line,
+                                                 int* column) const
+{
+    const CPlusPlus::Snapshot snapshot = CppEditor::CppModelManager::snapshot();
+    for (auto it = snapshot.begin(); it != snapshot.end(); ++it) {
+        const CPlusPlus::Document::Ptr document = it.value();
+        if (!document) {
+            continue;
+        }
+        for (int i = 0; i < document->globalSymbolCount(); ++i) {
+            CPlusPlus::Class* classSymbol = document->globalSymbolAt(i)->asClass();
+            if (classSymbol == nullptr) {
+                continue;
+            }
+            const CPlusPlus::Identifier* classIdentifier = classSymbol->identifier();
+            if (classIdentifier == nullptr) {
+                continue;
+            }
+            const QString currentClassName = QString::fromUtf8(classIdentifier->chars(),
+                                                               classIdentifier->size());
+            if (currentClassName != className) {
+                continue;
+            }
+            for (int j = 0; j < classSymbol->memberCount(); ++j) {
+                CPlusPlus::Symbol* member = classSymbol->memberAt(j);
+                if (member == nullptr || member->asFunction() == nullptr) {
+                    continue;
+                }
+                const CPlusPlus::Identifier* memberIdentifier = member->identifier();
+                if (memberIdentifier == nullptr) {
+                    continue;
+                }
+                const QString currentMemberName = QString::fromUtf8(memberIdentifier->chars(),
+                                                                    memberIdentifier->size());
+                if (currentMemberName != methodName) {
+                    continue;
+                }
+                *filePath = member->filePath().toString();
+                *line = member->line();
+                *column = member->column();
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool QmlCppFollowSymbolPlugin::findMethodInFile(const QString& filePath,
+                                                const QString& methodName,
+                                                int* line, int* column) const
+{
+    if (filePath.isEmpty() || methodName.isEmpty()) {
+        return false;
+    }
+    QFile file(filePath);
+    if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) {
+        return false;
+    }
+    const QString content = QString::fromUtf8(file.readAll());
+    static const QRegularExpression callPrefixRegExp(
+        QStringLiteral("(?:^|[^A-Za-z0-9_])(?:return|else|if|while|for|switch|catch|throw|new|"
+                       "delete|case|co_return|co_await)$"));
+    const QRegularExpression pattern(QStringLiteral("\\b")
+                                     + QRegularExpression::escape(methodName)
+                                     + QStringLiteral("\\s*\\("));
+    QRegularExpressionMatchIterator matches = pattern.globalMatch(content);
+    while (matches.hasNext()) {
+        const QRegularExpressionMatch match = matches.next();
+        const int offset = match.capturedStart();
+        const int lineStart = content.lastIndexOf(QLatin1Char('\n'), offset - 1) + 1;
+        const QString prefix = content.mid(lineStart, offset - lineStart).trimmed();
+        if (prefix.isEmpty()) {
+            continue;
+        }
+        const QChar last = prefix.at(prefix.size() - 1);
+        if (!(last.isLetterOrNumber() || last == QLatin1Char('_') || last == QLatin1Char('*')
+              || last == QLatin1Char('&') || last == QLatin1Char('>'))) {
+            continue;
+        }
+        if (callPrefixRegExp.match(prefix).hasMatch()) {
+            continue;
+        }
+        int depth = 0;
+        int pos = match.capturedEnd() - 1;
+        for (; pos < content.size(); ++pos) {
+            const QChar ch = content.at(pos);
+            if (ch == QLatin1Char('(')) {
+                ++depth;
+            } else if (ch == QLatin1Char(')')) {
+                --depth;
+                if (depth == 0) {
+                    ++pos;
+                    break;
+                }
+            }
+        }
+        if (depth != 0) {
+            continue;
+        }
+        while (pos < content.size() && content.at(pos).isSpace()) {
+            ++pos;
+        }
+        const QString tail = content.mid(pos, 16);
+        if (!(tail.startsWith(QLatin1Char(';')) || tail.startsWith(QLatin1Char('{'))
+              || tail.startsWith(QLatin1String("const")) || tail.startsWith(QLatin1String("override"))
+              || tail.startsWith(QLatin1String("noexcept")) || tail.startsWith(QLatin1String("final"))
+              || tail.startsWith(QLatin1String("->")) || tail.startsWith(QLatin1Char(':')))) {
+            continue;
+        }
+        *line = content.left(offset).count(QLatin1Char('\n')) + 1;
+        *column = offset - content.lastIndexOf(QLatin1Char('\n'), offset - 1);
+        return true;
+    }
+    return false;
+}
+
+bool QmlCppFollowSymbolPlugin::resolveMemberTarget(const QTextCursor& cursor,
+                                                   const RegistrationIndex& index,
+                                                   QString* filePath, int* line,
+                                                   int* column)
+{
+    const QString lineText = cursor.block().text();
+    QString receiver;
+    QString member;
+    if (!findMemberAccess(lineText, cursor.columnNumber(), &receiver, &member)) {
+        return false;
+    }
+    QString receiverClass;
+    if (!resolveReceiverClass(index, receiver, &receiverClass)) {
+        return false;
+    }
+    const QString classFile = index.filePathFor(receiverClass);
+    if (!classFile.isEmpty() && findMethodInFile(classFile, member, line, column)) {
+        *filePath = classFile;
+        return true;
+    }
+    if (findMethodInClass(receiverClass, member, filePath, line, column)) {
+        return true;
+    }
+    if (classFile.isEmpty()) {
+        QString classFilePath;
+        int classLine = 0;
+        int classColumn = 0;
+        if (findClassInCodeModel(receiverClass, &classFilePath, &classLine, &classColumn)
+            && findMethodInFile(classFilePath, member, line, column)) {
+            *filePath = classFilePath;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool QmlCppFollowSymbolPlugin::resolveTarget(const QTextCursor& cursor,
+                                             const RegistrationIndex& index,
+                                             QString* filePath, int* line,
+                                             int* column)
+{
+    if (resolveMemberTarget(cursor, index, filePath, line, column)) {
+        return true;
+    }
+    const QString token = wordAt(cursor.block().text(), cursor.columnNumber());
+    const QString className = index.classNameFor(token);
+    if (!className.isEmpty()) {
+        return findClassInCodeModel(className, filePath, line, column);
+    }
+    const QString symbolName = index.symbolNameFor(token);
+    if (symbolName.isEmpty()) {
+        return false;
+    }
+    const QString symbolFilePath = index.symbolFilePathFor(token);
+    if (findSymbolInCodeModel(symbolName, symbolFilePath, filePath, line, column, false)) {
+        return true;
+    }
+    if (findSymbolInFile(symbolFilePath, symbolName, line, column)) {
+        *filePath = symbolFilePath;
+        return true;
+    }
+    const int symbolLine = index.symbolLineFor(token);
+    if (!symbolFilePath.isEmpty() && symbolLine > 0) {
+        *filePath = symbolFilePath;
+        *line = symbolLine;
+        *column = 1;
+        return true;
+    }
+    return false;
+}
+
+bool QmlCppFollowSymbolPlugin::handleHoverMouseMove(QObject* watched, const QMouseEvent* event)
+{
+    QWidget* widget = qobject_cast<QWidget*>(watched);
+    if (widget == nullptr) {
+        return false;
+    }
+    if (!(event->modifiers() & Qt::ControlModifier)) {
+        if (mHoverTimer->isActive() || mPendingHoverEditorWidget != nullptr
+            || mHoverEditorWidget != nullptr) {
+            mHoverTimer->stop();
+            mPendingHoverEditorWidget = nullptr;
+            clearHoverLink("no-modifier");
+        }
+        return false;
+    }
+    TextEditor::TextEditorWidget* editorWidget =
+        qobject_cast<TextEditor::TextEditorWidget*>(watched);
+    QPoint viewportPos;
+    if (editorWidget != nullptr) {
+        viewportPos = editorWidget->viewport()->mapFrom(editorWidget, event->position().toPoint());
+    } else if (widget != nullptr) {
+        TextEditor::TextEditorWidget* parentEditor =
+            qobject_cast<TextEditor::TextEditorWidget*>(widget->parentWidget());
+        if (parentEditor != nullptr && widget == parentEditor->viewport()) {
+            editorWidget = parentEditor;
+            viewportPos = event->position().toPoint();
+        }
+    }
+    if (editorWidget == nullptr) {
+        mHoverTimer->stop();
+        mPendingHoverEditorWidget = nullptr;
+        clearHoverLink("no-editor");
+        return false;
+    }
+    TextEditor::TextDocument* textDocument = editorWidget->textDocument();
+    if (textDocument == nullptr) {
+        mHoverTimer->stop();
+        mPendingHoverEditorWidget = nullptr;
+        clearHoverLink("no-document");
+        return false;
+    }
+    const QString suffix = textDocument->filePath().suffix();
+    if (suffix.compare("qml", Qt::CaseInsensitive) != 0
+        && suffix.compare("js", Qt::CaseInsensitive) != 0) {
+        if (mHoverEditorWidget == editorWidget || mPendingHoverEditorWidget == editorWidget) {
+            mHoverTimer->stop();
+            mPendingHoverEditorWidget = nullptr;
+            clearHoverLink("not-qml");
+        }
+        return false;
+    }
+    const bool swallow = scheduleHoverUpdate(editorWidget, viewportPos);
+    return swallow && event->buttons() == Qt::NoButton;
+}
+
+void QmlCppFollowSymbolPlugin::handleHoverModifierChanged(bool ctrlDown)
+{
+    if (!ctrlDown) {
+        mHoverTimer->stop();
+        mPendingHoverEditorWidget = nullptr;
+        clearHoverLink("ctrl-release");
+        return;
+    }
+    TextEditor::BaseTextEditor* editor = TextEditor::BaseTextEditor::currentTextEditor();
+    if (editor == nullptr || editor->editorWidget() == nullptr) {
+        return;
+    }
+    TextEditor::TextEditorWidget* editorWidget = editor->editorWidget();
+    const QPoint viewportPos = editorWidget->viewport()->mapFromGlobal(QCursor::pos());
+    if (!editorWidget->viewport()->rect().contains(viewportPos)) {
+        return;
+    }
+    scheduleHoverUpdate(editorWidget, viewportPos);
+}
+
+bool QmlCppFollowSymbolPlugin::scheduleHoverUpdate(TextEditor::TextEditorWidget* editorWidget,
+                                                   const QPoint& viewportPos)
+{
+    const QTextCursor cursor = editorWidget->cursorForPosition(viewportPos);
+    int tokenStart = 0;
+    int tokenEnd = 0;
+    if (!hoverTokenRange(cursor, &tokenStart, &tokenEnd)) {
+        if (mHoverEditorWidget == editorWidget || mPendingHoverEditorWidget == editorWidget) {
+            mHoverTimer->stop();
+            mPendingHoverEditorWidget = nullptr;
+            clearHoverLink("no-token");
+        }
+        return false;
+    }
+    if (mHoverEditorWidget == editorWidget
+        && mHoverTokenStart == tokenStart && mHoverTokenEnd == tokenEnd) {
+        return mHoverLinkShown;
+    }
+    if (mPendingHoverEditorWidget == editorWidget
+        && mPendingHoverTokenStart == tokenStart && mPendingHoverTokenEnd == tokenEnd) {
+        mPendingHoverViewportPos = viewportPos;
+        return false;
+    }
+    if (mHoverLinkShown) {
+        clearHoverLink("token-change");
+    }
+    mPendingHoverEditorWidget = editorWidget;
+    mPendingHoverViewportPos = viewportPos;
+    mPendingHoverTokenStart = tokenStart;
+    mPendingHoverTokenEnd = tokenEnd;
+    mHoverTimer->start(0);
+    return false;
+}
+
+void QmlCppFollowSymbolPlugin::flushHoverUpdate(void)
+{
+    TextEditor::TextEditorWidget* editorWidget = mPendingHoverEditorWidget;
+    mPendingHoverEditorWidget = nullptr;
+    mPendingHoverTokenStart = -1;
+    mPendingHoverTokenEnd = -1;
+    if (editorWidget == nullptr) {
+        return;
+    }
+    if (!(QGuiApplication::keyboardModifiers() & Qt::ControlModifier)
+        || !editorWidget->viewport()->rect().contains(mPendingHoverViewportPos)) {
+        clearHoverLink("timer-guard");
+        return;
+    }
+    updateHoverLink(editorWidget, editorWidget->cursorForPosition(mPendingHoverViewportPos));
+}
+
+void QmlCppFollowSymbolPlugin::updateHoverLink(TextEditor::TextEditorWidget* editorWidget,
+                                               const QTextCursor& cursor)
+{
+    if (editorWidget == nullptr) {
+        clearHoverLink("update-null");
+        return;
+    }
+    int documentStart = 0;
+    int documentEnd = 0;
+    if (!hoverTokenRange(cursor, &documentStart, &documentEnd)) {
+        clearHoverLink("update-no-token");
+        return;
+    }
+    if (mHoverEditorWidget == editorWidget
+        && mHoverTokenStart == documentStart
+        && mHoverTokenEnd == documentEnd) {
+        return;
+    }
+
+    clearHoverLink("new-token");
+    mHoverEditorWidget = editorWidget;
+    mHoverTokenStart = documentStart;
+    mHoverTokenEnd = documentEnd;
+
+    TextEditor::TextDocument* textDocument = editorWidget->textDocument();
+    if (textDocument == nullptr) {
+        return;
+    }
+    ProjectExplorer::Project* project = findProjectForFile(textDocument->filePath());
+    if (project == nullptr) {
+        return;
+    }
+    RegistrationIndex* index = ensureProjectIndex(project);
+    if (index == nullptr) {
+        return;
+    }
+    if (mRescanTimer->isActive()) {
+        flushPendingRescans();
+    }
+
+    QTextCursor tokenCursor(editorWidget->document());
+    tokenCursor.setPosition(documentStart);
+    QString targetFile;
+    int targetLine = 0;
+    int targetColumn = 0;
+    if (!resolveTarget(tokenCursor, *index, &targetFile, &targetLine, &targetColumn)) {
+        return;
+    }
+
+    QTextEdit::ExtraSelection selection;
+    selection.cursor = QTextCursor(editorWidget->document());
+    selection.cursor.setPosition(documentStart);
+    selection.cursor.setPosition(documentEnd, QTextCursor::KeepAnchor);
+    selection.format = textDocument->fontSettings().toTextCharFormat(TextEditor::C_LINK);
+    selection.format.setFontUnderline(true);
+    QList<QTextEdit::ExtraSelection> selections;
+    selections.append(selection);
+    editorWidget->setExtraSelections(Utils::Id(Constants::HOVER_LINK_ID), selections);
+    editorWidget->viewport()->setCursor(Qt::PointingHandCursor);
+    if (!mHoverOverrideCursor) {
+        QApplication::setOverrideCursor(Qt::PointingHandCursor);
+        mHoverOverrideCursor = true;
+    }
+    mHoverLinkShown = true;
+}
+
+bool QmlCppFollowSymbolPlugin::hoverTokenRange(const QTextCursor& cursor,
+                                               int* documentStart,
+                                               int* documentEnd) const
+{
+    const QString lineText = cursor.block().text();
+    int column = cursor.columnNumber();
+    int tokenStart = wordStartAt(lineText, column);
+    if (tokenStart < 0 && column > 0) {
+        --column;
+        tokenStart = wordStartAt(lineText, column);
+    }
+    if (tokenStart < 0) {
+        return false;
+    }
+    int tokenEnd = tokenStart;
+    while (tokenEnd < lineText.size()
+           && (lineText.at(tokenEnd).isLetterOrNumber()
+               || lineText.at(tokenEnd) == QLatin1Char('_'))) {
+        ++tokenEnd;
+    }
+    *documentStart = cursor.block().position() + tokenStart;
+    *documentEnd = cursor.block().position() + tokenEnd;
+    return true;
+}
+
+void QmlCppFollowSymbolPlugin::clearHoverLink(const char* reason)
+{
+    Q_UNUSED(reason)
+    if (mHoverOverrideCursor) {
+        QApplication::restoreOverrideCursor();
+        mHoverOverrideCursor = false;
+    }
+    if (mHoverEditorWidget != nullptr) {
+        mHoverEditorWidget->setExtraSelections(Utils::Id(Constants::HOVER_LINK_ID),
+                                               QList<QTextEdit::ExtraSelection>());
+        if (mHoverLinkShown) {
+            mHoverEditorWidget->viewport()->setCursor(Qt::IBeamCursor);
+        }
+    }
+    mHoverEditorWidget = nullptr;
+    mHoverTokenStart = -1;
+    mHoverTokenEnd = -1;
+    mHoverLinkShown = false;
 }
 
 ProjectExplorer::Project* QmlCppFollowSymbolPlugin::findProjectForFile(
@@ -443,6 +1113,25 @@ void QmlCppFollowSymbolPlugin::followSymbol(const QTextCursor& cursor)
     }
 
     const QString token = wordAt(cursor.block().text(), cursor.columnNumber());
+    QString receiver;
+    QString member;
+    if (findMemberAccess(cursor.block().text(), cursor.columnNumber(), &receiver, &member)) {
+        QString methodFile;
+        int methodLine = 0;
+        int methodColumn = 0;
+        if (resolveMemberTarget(cursor, *index, &methodFile, &methodLine, &methodColumn)) {
+            qWarning("[QmlCppFollowSymbol] HIT member %s.%s -> %s:%d",
+                     qPrintable(receiver), qPrintable(member),
+                     qPrintable(methodFile), methodLine);
+            Core::EditorManager::openEditorAt(
+                Utils::Link(Utils::FilePath::fromString(methodFile), methodLine, methodColumn));
+            return;
+        }
+        QString receiverClass;
+        resolveReceiverClass(*index, receiver, &receiverClass);
+        qWarning("[QmlCppFollowSymbol] member miss receiver=%s member=%s receiverClass=%s",
+                 qPrintable(receiver), qPrintable(member), qPrintable(receiverClass));
+    }
     const QString className = index->classNameFor(token);
     const QString headerPath = index->filePathFor(className);
     const QString symbolName = index->symbolNameFor(token);
