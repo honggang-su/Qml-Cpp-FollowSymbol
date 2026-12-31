@@ -12,6 +12,7 @@
 #include <QSet>
 #include <QSharedPointer>
 #include <QString>
+#include <QStringList>
 
 class QMouseEvent;
 class QTimer;
@@ -92,6 +93,18 @@ private:
                            QString* filePath, int* line, int* column) const;
     bool findMethodInFile(const QString& filePath, const QString& methodName,
                           int* line, int* column) const;
+    bool findMemberChain(const QString& line, int column, QStringList* chain) const;
+    bool isMemberCall(const QString& line, int column) const;
+    bool resolvePropertyTarget(const QStringList& chain, const RegistrationIndex& index,
+                               QString* filePath, int* line, int* column) const;
+    bool findPropertyInFile(const QString& filePath, const QString& className,
+                            const QString& propertyName, QString* typeName,
+                            int* line, int* column) const;
+    bool findPropertyInContent(const QString& content, const QString& className,
+                               const QString& propertyName, QString* typeName,
+                               int* line, int* column) const;
+    QString maskedCode(const QString& content) const;
+    QString simpleTypeName(const QString& typeName) const;
     bool resolveMemberTarget(const QTextCursor& cursor, const RegistrationIndex& index,
                              QString* filePath, int* line, int* column);
     bool resolveTarget(const QTextCursor& cursor, const RegistrationIndex& index,

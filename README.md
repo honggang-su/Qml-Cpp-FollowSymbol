@@ -5,6 +5,8 @@ Qt Creator 插件：在 QML 编辑器中从 QML 符号跳转到对应的 C++ 声
 ## 功能
 
 - 在 `.qml` / `.js` 编辑器里支持 **F2** 和 **Ctrl+左键** 跳转。
+- 支持 QML 成员调用（`obj.method()`）跳转到 C++ 成员函数声明。
+- 支持 QML 属性访问（`obj.property`、`a.b.c` 属性链）跳转到 C++ 的 `Q_PROPERTY(...)` 声明；同时识别项目中的 `REGISTER_QML_PROPERTY(type, property, ...)` 宏注册属性（支持 `Q_GADGET` 值类型的多级属性链）。
 - 支持以下 QML 名称到 C++ 的映射：
   - `qmlRegisterType<T>(..., "Name")`
   - `qmlRegisterSingletonInstance<T>(..., "Name", ...)`

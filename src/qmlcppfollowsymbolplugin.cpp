@@ -725,6 +725,390 @@ bool QmlCppFollowSymbolPlugin::findMethodInFile(const QString& filePath,
     return false;
 }
 
+bool QmlCppFollowSymbolPlugin::findMemberChain(const QString& line, int column,
+                                               QStringList* chain) const
+{
+    chain->clear();
+    const int tokenStart = wordStartAt(line, column);
+    if (tokenStart < 0) {
+        return false;
+    }
+    int tokenEnd = tokenStart;
+    while (tokenEnd < line.size()
+           && (line.at(tokenEnd).isLetterOrNumber() || line.at(tokenEnd) == QLatin1Char('_'))) {
+        ++tokenEnd;
+    }
+    chain->prepend(line.mid(tokenStart, tokenEnd - tokenStart));
+    int pos = tokenStart - 1;
+    while (true) {
+        while (pos >= 0 && line.at(pos).isSpace()) {
+            --pos;
+        }
+        if (pos < 0 || line.at(pos) != QLatin1Char('.')) {
+            break;
+        }
+        --pos;
+        while (pos >= 0 && line.at(pos).isSpace()) {
+            --pos;
+        }
+        const int receiverEnd = pos + 1;
+        while (pos >= 0
+               && (line.at(pos).isLetterOrNumber() || line.at(pos) == QLatin1Char('_'))) {
+            --pos;
+        }
+        const int receiverStart = pos + 1;
+        if (receiverStart >= receiverEnd) {
+            chain->clear();
+            return false;
+        }
+        chain->prepend(line.mid(receiverStart, receiverEnd - receiverStart));
+    }
+    return chain->size() >= 2;
+}
+
+bool QmlCppFollowSymbolPlugin::isMemberCall(const QString& line, int column) const
+{
+    const int tokenStart = wordStartAt(line, column);
+    if (tokenStart < 0) {
+        return false;
+    }
+    int pos = tokenStart;
+    while (pos < line.size()
+           && (line.at(pos).isLetterOrNumber() || line.at(pos) == QLatin1Char('_'))) {
+        ++pos;
+    }
+    while (pos < line.size() && line.at(pos).isSpace()) {
+        ++pos;
+    }
+    return pos < line.size() && line.at(pos) == QLatin1Char('(');
+}
+
+QString QmlCppFollowSymbolPlugin::maskedCode(const QString& content) const
+{
+    QString masked = content;
+    int state = 0;  // 0 普通代码, 1 行注释, 2 块注释, 3 字符串, 4 字符
+    for (int i = 0; i < masked.size(); ++i) {
+        const QChar ch = masked.at(i);
+        const QChar next = (i + 1 < masked.size()) ? masked.at(i + 1) : QChar();
+        if (state == 0) {
+            if (ch == QLatin1Char('/') && next == QLatin1Char('/')) {
+                masked[i] = QLatin1Char(' ');
+                masked[i + 1] = QLatin1Char(' ');
+                ++i;
+                state = 1;
+            } else if (ch == QLatin1Char('/') && next == QLatin1Char('*')) {
+                masked[i] = QLatin1Char(' ');
+                masked[i + 1] = QLatin1Char(' ');
+                ++i;
+                state = 2;
+            } else if (ch == QLatin1Char('"')) {
+                masked[i] = QLatin1Char(' ');
+                state = 3;
+            } else if (ch == QLatin1Char('\'')) {
+                masked[i] = QLatin1Char(' ');
+                state = 4;
+            }
+        } else if (state == 1) {
+            if (ch == QLatin1Char('\n')) {
+                state = 0;
+            } else {
+                masked[i] = QLatin1Char(' ');
+            }
+        } else if (state == 2) {
+            if (ch == QLatin1Char('*') && next == QLatin1Char('/')) {
+                masked[i] = QLatin1Char(' ');
+                masked[i + 1] = QLatin1Char(' ');
+                ++i;
+                state = 0;
+            } else if (ch != QLatin1Char('\n')) {
+                masked[i] = QLatin1Char(' ');
+            }
+        } else {
+            const QChar quote = (state == 3) ? QLatin1Char('"') : QLatin1Char('\'');
+            if (ch == QLatin1Char('\\')) {
+                masked[i] = QLatin1Char(' ');
+                if (i + 1 < masked.size()) {
+                    masked[i + 1] = QLatin1Char(' ');
+                    ++i;
+                }
+            } else if (ch == quote) {
+                masked[i] = QLatin1Char(' ');
+                state = 0;
+            } else if (ch != QLatin1Char('\n')) {
+                masked[i] = QLatin1Char(' ');
+            }
+        }
+    }
+    return masked;
+}
+
+QString QmlCppFollowSymbolPlugin::simpleTypeName(const QString& typeName) const
+{
+    QString name = typeName.trimmed();
+    const int templateStart = name.indexOf(QLatin1Char('<'));
+    if (templateStart >= 0) {
+        name = name.left(templateStart);
+    }
+    static const QRegularExpression qualifierRegExp(QStringLiteral("\\b(?:const|volatile)\\b"));
+    name.remove(qualifierRegExp);
+    name.remove(QLatin1Char('*'));
+    name.remove(QLatin1Char('&'));
+    name = name.trimmed();
+    const int separator = name.lastIndexOf(QLatin1String("::"));
+    if (separator >= 0) {
+        name = name.mid(separator + 2);
+    }
+    return name.trimmed();
+}
+
+bool QmlCppFollowSymbolPlugin::findPropertyInContent(const QString& content,
+                                                     const QString& className,
+                                                     const QString& propertyName,
+                                                     QString* typeName, int* line,
+                                                     int* column) const
+{
+    if (typeName != nullptr) {
+        typeName->clear();
+    }
+    *line = 0;
+    *column = 0;
+    const QString masked = maskedCode(content);
+
+    int bodyStart = 0;
+    int bodyEnd = masked.size();
+    if (!className.isEmpty()) {
+        const QRegularExpression classRegExp(
+            QStringLiteral("\\b(?:class|struct)\\s+") + QRegularExpression::escape(className)
+            + QStringLiteral("\\b"));
+        bool foundBody = false;
+        QRegularExpressionMatchIterator classMatches = classRegExp.globalMatch(masked);
+        while (classMatches.hasNext()) {
+            const QRegularExpressionMatch classMatch = classMatches.next();
+            int pos = classMatch.capturedEnd();
+            while (pos < masked.size() && masked.at(pos).isSpace()) {
+                ++pos;
+            }
+            if (pos >= masked.size() || masked.at(pos) == QLatin1Char(';')) {
+                continue;
+            }
+            const int openBrace = masked.indexOf(QLatin1Char('{'), pos);
+            const int semicolon = masked.indexOf(QLatin1Char(';'), pos);
+            if (openBrace < 0 || (semicolon >= 0 && semicolon < openBrace)) {
+                continue;
+            }
+            int depth = 1;
+            int closeBrace = openBrace + 1;
+            for (; closeBrace < masked.size(); ++closeBrace) {
+                const QChar ch = masked.at(closeBrace);
+                if (ch == QLatin1Char('{')) {
+                    ++depth;
+                } else if (ch == QLatin1Char('}')) {
+                    --depth;
+                    if (depth == 0) {
+                        break;
+                    }
+                }
+            }
+            if (depth != 0) {
+                continue;
+            }
+            bodyStart = openBrace + 1;
+            bodyEnd = closeBrace;
+            foundBody = true;
+            break;
+        }
+        if (!foundBody) {
+            return false;
+        }
+    }
+    const QString body = masked.mid(bodyStart, bodyEnd - bodyStart);
+
+    static const QRegularExpression qPropertyRegExp(QStringLiteral("\\bQ_PROPERTY\\s*\\("));
+    static const QRegularExpression attributeRegExp(
+        QStringLiteral("\\b(?:READ|WRITE|MEMBER|RESET|NOTIFY|REVISION|DESIGNABLE|SCRIPTABLE|"
+                       "STORED|USER|BINDABLE|CONSTANT|FINAL|REQUIRED)\\b"));
+    static const QRegularExpression nameRegExp(
+        QStringLiteral("([A-Za-z_][A-Za-z0-9_]*)\\s*$"));
+    QRegularExpressionMatchIterator propertyMatches = qPropertyRegExp.globalMatch(body);
+    while (propertyMatches.hasNext()) {
+        const QRegularExpressionMatch match = propertyMatches.next();
+        const int innerStart = match.capturedEnd();
+        int depth = 1;
+        int pos = innerStart;
+        for (; pos < body.size(); ++pos) {
+            const QChar ch = body.at(pos);
+            if (ch == QLatin1Char('(')) {
+                ++depth;
+            } else if (ch == QLatin1Char(')')) {
+                --depth;
+                if (depth == 0) {
+                    break;
+                }
+            }
+        }
+        if (depth != 0) {
+            continue;
+        }
+        const QString inner = body.mid(innerStart, pos - innerStart);
+        const QRegularExpressionMatch attributeMatch = attributeRegExp.match(inner);
+        const int prefixLength = attributeMatch.hasMatch()
+            ? attributeMatch.capturedStart() : inner.size();
+        const QString prefix = inner.left(prefixLength);
+        const QRegularExpressionMatch nameMatch = nameRegExp.match(prefix);
+        if (!nameMatch.hasMatch() || nameMatch.captured(1) != propertyName) {
+            continue;
+        }
+        const int nameOffset = bodyStart + innerStart + nameMatch.capturedStart(1);
+        *line = masked.left(nameOffset).count(QLatin1Char('\n')) + 1;
+        const int lineStart = masked.lastIndexOf(QLatin1Char('\n'), nameOffset - 1) + 1;
+        *column = nameOffset - lineStart + 1;
+        if (typeName != nullptr) {
+            *typeName = prefix.left(nameMatch.capturedStart(1)).trimmed();
+        }
+        return true;
+    }
+
+    static const QRegularExpression macroRegExp(
+        QStringLiteral("\\bREGISTER_QML_PROPERTY\\s*\\("));
+    QRegularExpressionMatchIterator macroMatches = macroRegExp.globalMatch(body);
+    while (macroMatches.hasNext()) {
+        const QRegularExpressionMatch match = macroMatches.next();
+        const int invocationLineStart = body.lastIndexOf(QLatin1Char('\n'),
+                                                        match.capturedStart()) + 1;
+        const QString invocationPrefix =
+            body.mid(invocationLineStart, match.capturedStart() - invocationLineStart).trimmed();
+        if (invocationPrefix.startsWith(QLatin1Char('#'))) {
+            continue;
+        }
+        const int innerStart = match.capturedEnd();
+        int depth = 1;
+        int pos = innerStart;
+        for (; pos < body.size(); ++pos) {
+            const QChar ch = body.at(pos);
+            if (ch == QLatin1Char('(')) {
+                ++depth;
+            } else if (ch == QLatin1Char(')')) {
+                --depth;
+                if (depth == 0) {
+                    break;
+                }
+            }
+        }
+        if (depth != 0) {
+            continue;
+        }
+        QStringList arguments;
+        QList<int> argumentStarts;
+        int argumentStart = innerStart;
+        int angleDepth = 0;
+        int parenDepth = 0;
+        for (int i = innerStart; i <= pos; ++i) {
+            const QChar ch = body.at(i);
+            if (ch == QLatin1Char('<')) {
+                ++angleDepth;
+            } else if (ch == QLatin1Char('>')) {
+                if (angleDepth > 0) {
+                    --angleDepth;
+                }
+            } else if (ch == QLatin1Char('(')) {
+                ++parenDepth;
+            } else if (ch == QLatin1Char(')')) {
+                if (parenDepth > 0) {
+                    --parenDepth;
+                }
+            }
+            if ((ch == QLatin1Char(',') && angleDepth == 0 && parenDepth == 0) || i == pos) {
+                arguments.append(body.mid(argumentStart, i - argumentStart).trimmed());
+                argumentStarts.append(argumentStart);
+                argumentStart = i + 1;
+            }
+        }
+        if (arguments.size() < 2 || arguments.at(1) != propertyName) {
+            continue;
+        }
+        int nameOffset = argumentStarts.at(1);
+        while (nameOffset < pos && body.at(nameOffset).isSpace()) {
+            ++nameOffset;
+        }
+        nameOffset += bodyStart;
+        *line = masked.left(nameOffset).count(QLatin1Char('\n')) + 1;
+        const int lineStart = masked.lastIndexOf(QLatin1Char('\n'), nameOffset - 1) + 1;
+        *column = nameOffset - lineStart + 1;
+        if (typeName != nullptr) {
+            *typeName = arguments.at(0);
+        }
+        return true;
+    }
+    return false;
+}
+
+bool QmlCppFollowSymbolPlugin::findPropertyInFile(const QString& filePath,
+                                                  const QString& className,
+                                                  const QString& propertyName,
+                                                  QString* typeName, int* line,
+                                                  int* column) const
+{
+    if (filePath.isEmpty() || propertyName.isEmpty()) {
+        return false;
+    }
+    QFile file(filePath);
+    if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) {
+        return false;
+    }
+    const QString content = QString::fromUtf8(file.readAll());
+    return findPropertyInContent(content, className, propertyName, typeName, line, column);
+}
+
+bool QmlCppFollowSymbolPlugin::resolvePropertyTarget(const QStringList& chain,
+                                                     const RegistrationIndex& index,
+                                                     QString* filePath, int* line,
+                                                     int* column) const
+{
+    if (chain.size() < 2) {
+        return false;
+    }
+    QString currentClass;
+    if (!resolveReceiverClass(index, chain.first(), &currentClass)) {
+        return false;
+    }
+    for (int i = 1; i < chain.size(); ++i) {
+        const QString& propertyName = chain.at(i);
+        QString classFile = index.filePathFor(currentClass);
+        if (classFile.isEmpty()) {
+            QString classFilePath;
+            int classLine = 0;
+            int classColumn = 0;
+            if (findClassInCodeModel(currentClass, &classFilePath, &classLine, &classColumn)) {
+                classFile = classFilePath;
+            }
+        }
+        if (classFile.isEmpty()) {
+            return false;
+        }
+        QString typeName;
+        int propertyLine = 0;
+        int propertyColumn = 0;
+        if (!findPropertyInFile(classFile, currentClass, propertyName, &typeName,
+                                &propertyLine, &propertyColumn)) {
+            return false;
+        }
+        if (i == chain.size() - 1) {
+            *filePath = classFile;
+            *line = propertyLine;
+            *column = propertyColumn;
+            qWarning("[QmlCppFollowSymbol] HIT property %s -> %s:%d",
+                     qPrintable(chain.join(QLatin1Char('.'))),
+                     qPrintable(classFile), propertyLine);
+            return true;
+        }
+        currentClass = simpleTypeName(typeName);
+        if (currentClass.isEmpty()) {
+            return false;
+        }
+    }
+    return false;
+}
+
 bool QmlCppFollowSymbolPlugin::resolveMemberTarget(const QTextCursor& cursor,
                                                    const RegistrationIndex& index,
                                                    QString* filePath, int* line,
@@ -735,6 +1119,13 @@ bool QmlCppFollowSymbolPlugin::resolveMemberTarget(const QTextCursor& cursor,
     QString member;
     if (!findMemberAccess(lineText, cursor.columnNumber(), &receiver, &member)) {
         return false;
+    }
+    if (!isMemberCall(lineText, cursor.columnNumber())) {
+        QStringList chain;
+        if (findMemberChain(lineText, cursor.columnNumber(), &chain)
+            && resolvePropertyTarget(chain, index, filePath, line, column)) {
+            return true;
+        }
     }
     QString receiverClass;
     if (!resolveReceiverClass(index, receiver, &receiverClass)) {
